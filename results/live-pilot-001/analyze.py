@@ -289,6 +289,7 @@ def pool_metrics(ms: list[dict], pooled_trials: list[dict]) -> dict:
 
 
 def compute(rows: list[dict]) -> dict:
+    """Analyze parsed rows. Use compute_bytes to include a source-file digest."""
     trials_by_ep = pair_trials(rows)
     E_IDS = ("E1", "E2", "E3")
     episodes = {}
@@ -344,12 +345,10 @@ def compute(rows: list[dict]) -> dict:
     # sanity: model identity set and no paid cost
     models = sorted({r.get("model") for r in rows if r.get("model")})
     billed_total = sum(float(r.get("cost") or 0) for r in rows)
-    raw_sha = hashlib.sha256(
-        Path(RAW_DEFAULT).read_bytes() if RAW_DEFAULT.exists() else b"").hexdigest()
     return {
         "pilot": "ECCMI-LIVE-PILOT-001",
         "raw_calls_rows": len(rows),
-        "raw_calls_sha256": raw_sha,
+        "raw_calls_sha256": None,
         "models": models,
         "chance_floor": CHANCE,
         "billed_cost_usd_total": round(billed_total, 6),
@@ -371,22 +370,28 @@ def compute(rows: list[dict]) -> dict:
     }
 
 
+def compute_bytes(raw: bytes) -> dict:
+    """Parse and hash the same input, including its original line endings."""
+    text = raw.decode("utf-8")
+    if text.lstrip().startswith("["):
+        rows = json.loads(text)
+    else:
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    metrics = compute(rows)
+    metrics["raw_calls_sha256"] = hashlib.sha256(raw).hexdigest()
+    return metrics
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", default=str(RAW_DEFAULT))
     ap.add_argument("--out", default=str(OUT_DEFAULT))
     args = ap.parse_args()
-    rows = []
-    raw_path = Path(args.raw)
-    if raw_path.exists():
-        text = raw_path.read_text(encoding="utf-8")
-        if text.lstrip().startswith("["):
-            rows = json.loads(text)
-        else:
-            for line in text.splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
-    metrics = compute(rows)
+    try:
+        raw = Path(args.raw).read_bytes()
+    except OSError as exc:
+        ap.error(str(exc))
+    metrics = compute_bytes(raw)
     Path(args.out).write_text(json.dumps(metrics, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps({
         "episodes": {ep: {

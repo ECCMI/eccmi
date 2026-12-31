@@ -5,11 +5,15 @@ No network, no API key, no writes. Run from the repository root:
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import sys
 import unittest
 from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PILOT = ROOT / "results" / "live-pilot-001"
@@ -154,6 +158,7 @@ class TestMetrics(unittest.TestCase):
                  decode_error=True, correct=False, text="???"),
         ]
         m = analyze.compute(rows)
+        self.assertIsNone(m["raw_calls_sha256"])
         ep = m["episodes"]["E1"]
         self.assertEqual(ep["trials"], 2)
         self.assertEqual(ep["accuracy_overall"], 0.5)
@@ -178,8 +183,43 @@ class TestMetrics(unittest.TestCase):
             ["deepseek-v4.1-flash", "glm-5.3-flash", "mimo-v2.6-flash", "qwen3.8-flash"],
         )
         # stored metrics are exactly what the published analyzer recomputes
-        recomputed = analyze.compute(rows)
+        recomputed = analyze.compute_bytes(raw_path.read_bytes())
         self.assertEqual(recomputed, stored)
+
+    def test_hashes_original_array_and_jsonl_bytes(self):
+        rows = json.loads((PILOT / "raw-calls.json").read_bytes())
+        expected = json.loads((PILOT / "metrics.json").read_bytes())
+        for fmt, raw in (
+            ("array", (json.dumps(rows, separators=(",", ":")) + "\n").encode()),
+            ("lines", b"".join(json.dumps(r).encode() + b"\r\n" for r in rows)),
+        ):
+            with self.subTest(fmt=fmt):
+                digest = hashlib.sha256(raw).hexdigest()
+                self.assertEqual(analyze.compute_bytes(raw), dict(expected, raw_calls_sha256=digest))
+
+    def test_cli_reads_selected_input_once(self):
+        raw = b"[]\r\n"
+        with (
+            patch.object(sys, "argv", ["analyze.py", "--raw", "alternate", "--out", "report"]),
+            patch.object(Path, "read_bytes", autospec=True, return_value=raw) as read,
+            patch.object(Path, "write_text", autospec=True) as write,
+            redirect_stdout(io.StringIO()),
+        ):
+            analyze.main()
+        read.assert_called_once_with(Path("alternate"))
+        self.assertEqual(json.loads(write.call_args.args[1]), analyze.compute_bytes(raw))
+
+    def test_missing_raw_leaves_output_untouched(self):
+        with (
+            patch.object(sys, "argv", ["analyze.py", "--raw", "missing", "--out", "report"]),
+            patch.object(Path, "read_bytes", side_effect=FileNotFoundError("missing")),
+            patch.object(Path, "write_text") as write,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            analyze.main()
+        self.assertEqual(caught.exception.code, 2)
+        write.assert_not_called()
 
     def test_emergent_pooled_counts_are_summed_per_episode(self):
         m = json.loads((PILOT / "metrics.json").read_text(encoding="utf-8"))
